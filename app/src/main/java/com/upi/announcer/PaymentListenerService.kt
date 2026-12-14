@@ -3,17 +3,17 @@ package com.upi.announcer
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -27,40 +27,44 @@ class PaymentListenerService : NotificationListenerService(), TextToSpeech.OnIni
     private var tts: TextToSpeech? = null
     private var lastAmount = ""
     private var lastTime = 0L
-    private var previousVolume = -1
+
+    companion object {
+        const val ACTION_REPEAT_LAST = "com.upi.announcer.REPEAT_LAST"
+        const val ACTION_TEST_VOICE = "com.upi.announcer.TEST_VOICE"
+
+        val APP_GROUPS = mapOf(
+            "phonepe" to listOf("com.phonepe.app", "com.phonepe.app.business"),
+            "gpay" to listOf("com.google.android.apps.nbu.paisa.user", "com.google.android.apps.nbu.paisa.merchant"),
+            "paytm" to listOf("net.one97.paytm", "com.paytm.merchants"),
+            "mobikwik" to listOf("com.mobikwik_new", "com.mobikwik_new.merchant"),
+            "others" to listOf("in.org.npci.upiapp", "com.bharatpe.app", "in.amazon.mShop.android.shopping", "com.dreamplug.androidapp"),
+            "sms" to listOf("com.google.android.apps.messaging", "com.android.mms", "com.samsung.android.messaging")
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
-        startAliveForeground()
         tts = TextToSpeech(this, this)
+        startAliveForeground()
     }
 
-    private fun startAliveForeground() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                "soundbox_alive", "UPI Soundbox Background Service",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_REPEAT_LAST -> {
+                val prefs = getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
+                val lastPhrase = prefs.getString("last_spoken_phrase", "") ?: ""
+                if (lastPhrase.isNotEmpty()) speakWithSoundboxBoost(lastPhrase)
+            }
+            ACTION_TEST_VOICE -> {
+                speakWithSoundboxBoost(buildPhrase("500", "Rahul Kumar"))
+            }
         }
-        val notif = NotificationCompat.Builder(this, "soundbox_alive")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("UPI Soundbox Active")
-            .setContentText("Listening for incoming UPI & Bank payments")
-            .setOngoing(true)
-            .build()
-        startForeground(999, notif)
+        return Service.START_STICKY
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             applyVoiceSettings()
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) { restoreVolume() }
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) { restoreVolume() }
-            })
         }
     }
 
@@ -68,181 +72,199 @@ class PaymentListenerService : NotificationListenerService(), TextToSpeech.OnIni
         val prefs = getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
         val lang = prefs.getString("voice_lang", "en") ?: "en"
         val speed = prefs.getFloat("voice_speed", 1.0f)
+
         val locale = when (lang) {
             "hi" -> Locale("hi", "IN")
             "gu" -> Locale("gu", "IN")
             else -> Locale("en", "IN")
         }
-        tts?.language = locale
-        tts?.setSpeechRate(speed)
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "ACTION_REPEAT_LAST") {
-            val prefs = getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
-            val lastPhrase = prefs.getString("last_phrase", "") ?: ""
-            if (lastPhrase.isNotEmpty()) speakOut(lastPhrase)
-        } else if (intent?.action == "ACTION_TEST_VOICE") {
-            speakOut(buildPhrase("500", "Rahul Kumar"))
+        val res = tts?.setLanguage(locale)
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts?.language = Locale("en", "IN")
         }
-        return super.onStartCommand(intent, flags, startId)
+        tts?.setSpeechRate(speed)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val pkg = sbn?.packageName ?: return
-        val prefs = getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
-
-        val appCategory = classifyPackage(pkg) ?: return
-        if (appCategory != "TEST" && !prefs.getBoolean("allow_$appCategory", true)) return
+        if (!isPackageAllowed(pkg)) return
 
         val extras = sbn.notification?.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: ""
-        val combined = "$title $text$bigText".trim()
-        if (combined.isEmpty()) return
+        val combined = "$title $text $bigText".trim()
 
-        val result = parsePayment(combined)
-        if (result == null) {
-            saveLog("Ignored: '$title' (Not a valid credit alert)")
-            return
-        }
+        val result = parseNotification(combined, title)
+        saveTestLog(result.logMessage, result.isValid)
 
-        val (amount, sender) = result
+        if (!result.isValid || result.amount == null) return
+
+        // 25-second duplicate cooldown (except for test notifications)
         val now = System.currentTimeMillis()
-        if (appCategory != "TEST" && amount == lastAmount && (now - lastTime) < 25_000) {
-            saveLog("Duplicate Skipped: ₹$amount within 25s")
+        if (pkg != packageName && result.amount == lastAmount && (now - lastTime) < 25_000) {
+            saveTestLog("Ignored: Duplicate ₹${result.amount} within 25s", false)
             return
         }
-        lastAmount = amount
+        lastAmount = result.amount
         lastTime = now
 
-        val phrase = buildPhrase(amount, sender)
-        prefs.edit().putString("last_phrase", phrase).apply()
+        val appLabel = getFriendlyAppName(pkg, title)
+        val phrase = buildPhrase(result.amount, result.sender)
 
-        saveTransaction(amount, sender, if (appCategory == "TEST") detectLabelFromText(combined) else appCategory)
-        saveLog("Detected ₹$amount ($sender) -> Speaking: \"$phrase\"")
-        speakOut(phrase)
+        getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
+            .edit().putString("last_spoken_phrase", phrase).apply()
 
-        sendBroadcast(Intent("com.upi.announcer.DATA_UPDATED").setPackage(packageName))
+        speakWithSoundboxBoost(phrase)
+        saveTransaction(appLabel, result.amount, result.sender)
+        sendBroadcast(Intent("com.upi.announcer.REFRESH_UI"))
     }
 
-    private fun classifyPackage(pkg: String): String? {
-        return when {
-            pkg == packageName -> "TEST"
-            pkg.contains("phonepe") -> "PhonePe"
-            pkg.contains("paisa") -> "GPay"
-            pkg.contains("paytm") -> "Paytm"
-            pkg.contains("mobikwik") -> "MobiKwik"
-            pkg.contains("bharatpe") || pkg.contains("npci") || pkg.contains("amazon") || pkg.contains("dreamplug") -> "OtherUPI"
-            pkg.contains("messaging") || pkg.contains("mms") -> "BankSMS"
-            else -> null
+    private fun isPackageAllowed(pkg: String): Boolean {
+        if (pkg == packageName) return true // Test Lab always allowed
+        val prefs = getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
+        for ((groupKey, pkgs) in APP_GROUPS) {
+            if (pkg in pkgs) {
+                return prefs.getBoolean("allow_$groupKey", true)
+            }
         }
+        return false
     }
 
-    private fun detectLabelFromText(raw: String): String {
-        val l = raw.lowercase(Locale.ROOT)
-        return when {
-            l.contains("gpay") || l.contains("paid you") -> "GPay"
-            l.contains("paytm") -> "Paytm"
-            l.contains("phonepe") -> "PhonePe"
-            l.contains("mobikwik") -> "MobiKwik"
-            l.contains("a/c") || l.contains("acct") || l.contains("credited") -> "BankSMS"
-            else -> "UPI"
-        }
-    }
+    private data class ParseResult(val isValid: Boolean, val amount: String?, val sender: String, val logMessage: String)
 
-    private fun parsePayment(raw: String): Pair<String, String>? {
+    private fun parseNotification(raw: String, title: String): ParseResult {
         val lower = raw.lowercase(Locale.ROOT)
         val blocked = listOf(
             "requested", "requesting", "debited", "sent to", "paid to",
             "otp", "failed", "declined", "pending", "settled", "total collection", "cashback up to"
         )
-        if (blocked.any { lower.contains(it) }) return null
+        val matchedBlock = blocked.firstOrNull { lower.contains(it) }
+        if (matchedBlock != null) {
+            return ParseResult(false, null, "", "Status: Ignored ❌\nReason: Blocked keyword '$matchedBlock' found")
+        }
 
         val positive = listOf("received", "credited", "paid you", "deposited", "collected")
-        if (positive.none { lower.contains(it) }) return null
+        if (positive.none { lower.contains(it) }) {
+            return ParseResult(false, null, "", "Status: Ignored ❌\nReason: No credit/received keyword found")
+        }
 
         val amtMatcher = Pattern.compile("(?:₹|Rs\\.?|INR)\\s*([0-9,]+(?:\\.[0-9]{1,2})?)", Pattern.CASE_INSENSITIVE)
             .matcher(raw)
-        if (!amtMatcher.find()) return null
-        val cleanAmt = amtMatcher.group(1)?.replace(",", "") ?: return null
-        val finalAmt = if (cleanAmt.endsWith(".00")) cleanAmt.dropLast(3) else cleanAmt
-
-        var sender = "UPI Customer"
-        val fromMatcher = Pattern.compile("(?:from|by)\\s+([A-Za-z0-9 ._@-]{2,25})", Pattern.CASE_INSENSITIVE).matcher(raw)
-        val paidYouMatcher = Pattern.compile("^([A-Za-z .]{2,25})\\s+paid you", Pattern.CASE_INSENSITIVE).matcher(raw)
-        if (paidYouMatcher.find()) {
-            sender = paidYouMatcher.group(1)?.trim() ?: sender
-        } else if (fromMatcher.find()) {
-            val extracted = fromMatcher.group(1)?.split(" in ", " on ", " via ", " (", " UPI")?.firstOrNull()?.trim()
-            if (!extracted.isNullOrEmpty() && !extracted.lowercase(Locale.ROOT).startsWith("vpa")) {
-                sender = extracted
-            }
+        if (!amtMatcher.find()) {
+            return ParseResult(false, null, "", "Status: Ignored ❌\nReason: No currency amount found")
         }
-        return Pair(finalAmt, sender)
+
+        val cleanAmt = amtMatcher.group(1)?.replace(",", "")?.let {
+            if (it.endsWith(".00")) it.dropLast(3) else it
+        } ?: return ParseResult(false, null, "", "Status: Ignored ❌")
+
+        val sender = extractSender(raw, title)
+        val phrase = buildPhrase(cleanAmt, sender)
+        return ParseResult(
+            true, cleanAmt, sender,
+            "Status: Valid Payment Detected ✅\nAmount: ₹$cleanAmt | Sender: $sender\nAction: Speaking '$phrase'"
+        )
+    }
+
+    private fun extractSender(raw: String, title: String): String {
+        val paidYou = Pattern.compile("^([A-Za-z0-9 .]+?)\\s+paid you", Pattern.CASE_INSENSITIVE).matcher(title)
+        if (paidYou.find()) return paidYou.group(1)?.trim() ?: "UPI Customer"
+
+        val fromMatch = Pattern.compile("from\\s+([A-Za-z0-9 .@]+?)(?:\\s+(?:in|on|via|to|upi|ref)|[.,]|$)", Pattern.CASE_INSENSITIVE)
+            .matcher(raw)
+        if (fromMatch.find()) {
+            val name = fromMatch.group(1)?.trim() ?: ""
+            if (name.length in 2..28) return name
+        }
+        return "UPI Payment"
     }
 
     private fun buildPhrase(amount: String, sender: String): String {
         val prefs = getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
         val lang = prefs.getString("voice_lang", "en") ?: "en"
-        val speakSender = prefs.getBoolean("speak_sender", true) && sender != "UPI Customer"
+        val speakSender = prefs.getBoolean("speak_sender", true)
+        val hasSender = speakSender && sender.isNotEmpty() && sender != "UPI Payment"
 
         return when (lang) {
-            "hi" -> if (speakSender) "$sender se$amount rupaye prapt hue" else "$amount rupaye prapt hue"
-            "gu" -> if (speakSender) "$sender tarafthi$amount rupiya malya che" else "$amount rupiya malya che"
-            else -> if (speakSender) "Rupees $amount received from $sender" else "Rupees $amount received"
+            "hi" -> if (hasSender) "$sender se $amount rupaye prapt hue" else "$amount rupaye prapt hue"
+            "gu" -> if (hasSender) "$sender tarafthi $amount rupiya malya che" else "$amount rupiya malya che"
+            else -> if (hasSender) "Rupees $amount received from $sender" else "Rupees $amount received"
         }
     }
 
-    private fun speakOut(phrase: String) {
+    private fun speakWithSoundboxBoost(phrase: String) {
         applyVoiceSettings()
         val prefs = getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("soundbox_mode", true)) {
-            val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            previousVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-            val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, maxVol, 0)
-            Handler(Looper.getMainLooper()).postDelayed({ restoreVolume() }, 6000)
+        val boost = prefs.getBoolean("soundbox_boost", true)
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val originalVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+
+        if (boost) {
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxVol, 0)
         }
-        val params = Bundle().apply { putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "UPI_VOICE") }
-        tts?.speak(phrase, TextToSpeech.QUEUE_FLUSH, params, "UPI_VOICE")
+
+        tts?.speak(phrase, TextToSpeech.QUEUE_ADD, null, "UPI_SOUND")
+
+        if (boost) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, originalVol, 0)
+            }, 4500)
+        }
     }
 
-    private fun restoreVolume() {
-        if (previousVolume >= 0) {
-            val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, previousVolume, 0)
-            previousVolume = -1
-        }
+    private fun getFriendlyAppName(pkg: String, title: String): String = when {
+        pkg.contains("phonepe") -> "PhonePe"
+        pkg.contains("paisa") -> "GPay"
+        pkg.contains("paytm") -> "Paytm"
+        pkg.contains("mobikwik") -> "MobiKwik"
+        pkg.contains("bharatpe") -> "BharatPe"
+        pkg.contains("messaging") || pkg.contains("mms") -> "Bank SMS"
+        pkg == packageName -> "Test Lab"
+        else -> title.ifEmpty { "UPI" }
     }
 
-    private fun saveTransaction(amount: String, sender: String, app: String) {
+    private fun saveTransaction(app: String, amount: String, sender: String) {
         val prefs = getSharedPreferences("upi_history", Context.MODE_PRIVATE)
-        val arr = JSONArray(prefs.getString("records", "[]"))
-        val now = Date()
+        val arr = JSONArray(prefs.getString("list", "[]"))
+        val now = System.currentTimeMillis()
         val obj = JSONObject().apply {
             put("amount", amount.toDoubleOrNull() ?: 0.0)
             put("amountStr", amount)
-            put("sender", sender)
             put("app", app)
-            put("ts", now.time)
-            put("dayKey", SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(now))
-            put("monthKey", SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(now))
-            put("yearKey", SimpleDateFormat("yyyy", Locale.getDefault()).format(now))
-            put("displayTime", SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(now))
+            put("sender", sender)
+            put("ts", now)
+            put("dateStr", SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(now)))
         }
         val updated = JSONArray().apply { put(obj) }
         for (i in 0 until minOf(arr.length(), 499)) updated.put(arr.get(i))
-        prefs.edit().putString("records", updated.toString()).apply()
+        prefs.edit().putString("list", updated.toString()).apply()
     }
 
-    private fun saveLog(msg: String) {
-        val time = SimpleDateFormat("hh:mm:ss a", Locale.getDefault()).format(Date())
-        getSharedPreferences("upi_prefs", Context.MODE_PRIVATE)
-            .edit().putString("last_log", "[$time]$msg").apply()
-        sendBroadcast(Intent("com.upi.announcer.DATA_UPDATED").setPackage(packageName))
+    private fun saveTestLog(msg: String, valid: Boolean) {
+        getSharedPreferences("upi_prefs", Context.MODE_PRIVATE).edit()
+            .putString("last_test_log", msg)
+            .putBoolean("last_test_valid", valid)
+            .apply()
+        sendBroadcast(Intent("com.upi.announcer.REFRESH_UI"))
     }
+
+    private fun startAliveForeground() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel("upi_alive", "Soundbox Active Service", NotificationManager.IMPORTANCE_LOW)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+            val notif = NotificationCompat.Builder(this, "upi_alive")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("UPI Soundbox Active")
+                .setContentText("Listening for incoming payment alerts")
+                .setOngoing(true)
+                .build()
+            startForeground(999, notif)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
 
     override fun onDestroy() {
         tts?.shutdown()
