@@ -1,4 +1,4 @@
-name: Build UPI Voice Announcer APK
+name: Build Android APK
 on:
   push:
     branches: [ "main" ]
@@ -21,5 +21,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: UPI-Voice-Announcer-APK
+          name: UPI-Voice-Announcer-Final
           path: app/build/outputs/apk/debug/app-debug.apk
